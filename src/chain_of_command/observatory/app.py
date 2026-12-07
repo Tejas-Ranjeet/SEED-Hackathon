@@ -8,9 +8,15 @@ accepts optional dependency-injected `run_launcher` / `run_canceller` callbacks 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import random
-from collections.abc import AsyncIterator, Awaitable, Callable
+import secrets
+import sqlite3
+import threading
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -44,10 +50,9 @@ RunCanceller = Callable[[str], Awaitable[dict[str, Any]]]
 
 _FAVICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
-    '<rect width="32" height="32" rx="4" fill="#FFCC00"/>'
-    '<rect x="3" y="3" width="26" height="26" rx="2" fill="none" stroke="#0B0B0B" stroke-width="2.5"/>'
-    '<path d="M9 16h13m-5-5 5 5-5 5" fill="none" stroke="#0B0B0B" stroke-width="2.8" '
-    'stroke-linecap="square" stroke-linejoin="miter"/>'
+    '<polygon points="16,2 28,9 28,23 16,30 4,23 4,9" fill="#6d28d9"/>'
+    '<polygon points="16,8.5 22.5,12.2 22.5,19.8 16,23.5 9.5,19.8 9.5,12.2" fill="none" stroke="#ffffff" stroke-width="1.9"/>'
+    '<circle cx="16" cy="16" r="2.6" fill="#ffffff"/>'
     "</svg>"
 )
 
@@ -58,20 +63,50 @@ _ACTIVE_STATES: frozenset[str] = frozenset(
 _TERMINAL_STATES: frozenset[str] = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
 
 
+def _normalize_allowed_hosts(allowed_hosts: Sequence[str] | None) -> frozenset[str]:
+    normalized: set[str] = set()
+    for raw in allowed_hosts or ():
+        item = str(raw).strip().lower()
+        if not item or "*" in item:
+            continue
+        try:
+            host = (urlsplit(f"//{item}").hostname or "").lower()
+        except ValueError:
+            host = ""
+        if host:
+            normalized.add(host)
+    return frozenset(normalized)
+
+
 def _check_mutation_request(
     request: Request,
     *,
+    allowed_hosts: frozenset[str] = frozenset(),
     require_json: bool = False,
 ) -> JSONResponse | None:
-    """Enforce loopback Host, same-origin Origin, and optional JSON Content-Type on mutations."""
+    """Enforce loopback or explicitly allowlisted Host, same-origin Origin, and JSON."""
     host_header = (request.headers.get("host") or "").strip().lower()
     if not host_header or "@" in host_header or "/" in host_header:
         return JSONResponse({"error": "Forbidden Host header."}, status_code=403)
+    req_scheme = (request.url.scheme or "http").lower()
+    client_host = (request.client.host if request.client else "") or ""
+    forwarded_proto = (
+        (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    )
     try:
         parsed_host = urlsplit(f"//{host_header}")
         host_name = (parsed_host.hostname or "").lower()
-        req_scheme = (request.url.scheme or "http").lower()
-        host_port = parsed_host.port or (443 if req_scheme == "https" else 80)
+        is_allowlisted_share = host_name in allowed_hosts
+        effective_scheme = (
+            forwarded_proto
+            if (
+                is_allowlisted_share
+                and client_host in _LOOPBACK_HOSTS
+                and forwarded_proto in {"http", "https"}
+            )
+            else req_scheme
+        )
+        host_port = parsed_host.port or (443 if effective_scheme == "https" else 80)
     except ValueError:
         return JSONResponse({"error": "Invalid Host header."}, status_code=403)
 
@@ -79,8 +114,8 @@ def _check_mutation_request(
         return JSONResponse({"error": "Cross-site request forbidden."}, status_code=403)
 
     origin = (request.headers.get("origin") or "").strip()
-    allowed_hosts = _LOOPBACK_HOSTS | ({"testserver"} if not origin else set())
-    if host_name not in allowed_hosts:
+    permitted_hosts = _LOOPBACK_HOSTS | allowed_hosts | ({"testserver"} if not origin else set())
+    if host_name not in permitted_hosts:
         return JSONResponse(
             {"error": "Non-loopback Host forbidden for state-changing requests."},
             status_code=403,
@@ -98,8 +133,8 @@ def _check_mutation_request(
             orig_scheme not in {"http", "https"}
             or parsed_origin.username is not None
             or parsed_origin.password is not None
-            or orig_scheme != req_scheme
-            or orig_host not in _LOOPBACK_HOSTS
+            or orig_scheme != effective_scheme
+            or orig_host not in (_LOOPBACK_HOSTS | allowed_hosts)
             or orig_host != host_name
             or orig_port != host_port
         ):
@@ -194,6 +229,159 @@ class _ReadOnlyFallbackComparator:
         return ComparisonReport(team=metrics[0], baseline=metrics[1])
 
 
+def _hash_password(password: str, salt_hex: str) -> str:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        bytes.fromhex(salt_hex),
+        120_000,
+    ).hex()
+
+
+class _ProfileStore:
+    """Offline-first SQLite store mapping operator accounts and their runs."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self._lock = threading.RLock()
+        db_str = str(db_path)
+        self._conn = sqlite3.connect(db_str, isolation_level=None, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            if db_str != ":memory:":
+                self._conn.execute("PRAGMA busy_timeout=5000;")
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS profiles (
+                    email TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    salt TEXT NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS profile_runs (
+                    run_id TEXT PRIMARY KEY,
+                    owner_email TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_profile_runs_owner
+                    ON profile_runs(owner_email);
+                """
+            )
+            self._seed_demo_operator()
+
+    def _seed_demo_operator(self) -> None:
+        email = "tejas@chainofcommand.local"
+        row = self._conn.execute("SELECT 1 FROM profiles WHERE email = ?", (email,)).fetchone()
+        if row is not None:
+            return
+        salt = secrets.token_hex(16)
+        pw_hash = _hash_password("demo2026", salt)
+        self._conn.execute(
+            "INSERT INTO profiles (email, name, role, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                email,
+                "Tejas Ranjeet",
+                "Verification Engineer",
+                salt,
+                pw_hash,
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+
+    def register(
+        self,
+        *,
+        name: str,
+        email: str,
+        password: str,
+        role: str = "Verification Engineer",
+    ) -> dict[str, str]:
+        clean_name = name.strip()
+        clean_email = email.strip().lower()
+        clean_role = role.strip() or "Verification Engineer"
+        if not clean_name or not clean_email or "@" not in clean_email:
+            raise ValueError("Enter a valid name and email address.")
+        if len(password) < 6:
+            raise ValueError("Password must be at least 6 characters.")
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT 1 FROM profiles WHERE email = ?", (clean_email,)
+            ).fetchone()
+            if existing is not None:
+                raise FileExistsError("An account with this email already exists — sign in.")
+            salt = secrets.token_hex(16)
+            pw_hash = _hash_password(password, salt)
+            self._conn.execute(
+                "INSERT INTO profiles (email, name, role, salt, password_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    clean_email,
+                    clean_name,
+                    clean_role,
+                    salt,
+                    pw_hash,
+                    datetime.now(UTC).isoformat(),
+                ),
+            )
+        return {"name": clean_name, "email": clean_email, "role": clean_role}
+
+    def authenticate(self, *, email: str, password: str) -> dict[str, str] | None:
+        clean_email = email.strip().lower()
+        if not clean_email or not password:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT email, name, role, salt, password_hash FROM profiles WHERE email = ?",
+                (clean_email,),
+            ).fetchone()
+        if row is None:
+            return None
+        candidate = _hash_password(password, str(row["salt"]))
+        if not hmac.compare_digest(candidate, str(row["password_hash"])):
+            return None
+        return {
+            "name": str(row["name"]),
+            "email": str(row["email"]),
+            "role": str(row["role"]),
+        }
+
+    def assign_runs(self, owner_email: str, run_ids: list[str]) -> None:
+        clean_owner = owner_email.strip().lower()
+        if not clean_owner or not run_ids:
+            return
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            for rid in run_ids:
+                clean_id = str(rid).strip()
+                if not clean_id:
+                    continue
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO profile_runs (run_id, owner_email, created_at) VALUES (?, ?, ?)",
+                    (clean_id, clean_owner, now_iso),
+                )
+
+    def get_run_ids_for_owner(self, owner_email: str) -> set[str]:
+        clean_owner = owner_email.strip().lower()
+        if not clean_owner:
+            return set()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT run_id FROM profile_runs WHERE owner_email = ?", (clean_owner,)
+            ).fetchall()
+        return {str(r["run_id"]) for r in rows}
+
+    def get_owner_map(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT run_id, owner_email FROM profile_runs").fetchall()
+        return {str(r["run_id"]): str(r["owner_email"]) for r in rows}
+
+    def remove_run(self, run_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM profile_runs WHERE run_id = ?", (run_id,))
+
+
 def create_observatory_app(
     store: RunStoreProtocol,
     *,
@@ -201,17 +389,32 @@ def create_observatory_app(
     run_launcher: RunLauncher | None = None,
     run_canceller: RunCanceller | None = None,
     runtime_defaults: dict[str, Any] | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> Starlette:
     """Create the Starlette Observatory API + SSE + static UI application."""
     comp = comparator or _ReadOnlyFallbackComparator()
     defaults = dict(runtime_defaults or {})
+    extra_allowed_hosts = _normalize_allowed_hosts(allowed_hosts)
     sys_rng = random.SystemRandom()
+    raw_db_path = getattr(store, "db_path", None)
+    if isinstance(raw_db_path, Path) and str(raw_db_path) != ":memory:":
+        profile_db: Path | str = raw_db_path.parent / "observatory_profiles.db"
+    else:
+        profile_db = ":memory:"
+    profile_store = _ProfileStore(profile_db)
 
     async def index(_request: Request) -> Response:
         index_file = STATIC_DIR / "index.html"
         return HTMLResponse(index_file.read_text(encoding="utf-8"))
 
     async def favicon(_request: Request) -> Response:
+        logo_file = STATIC_DIR / "logo.png"
+        if logo_file.is_file():
+            return Response(
+                logo_file.read_bytes(),
+                media_type="image/png",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
         return Response(
             _FAVICON_SVG,
             media_type="image/svg+xml",
@@ -230,7 +433,60 @@ def create_observatory_app(
             }
         )
 
-    async def list_runs(_request: Request) -> Response:
+    async def auth_register(request: Request) -> Response:
+        guard = _check_mutation_request(
+            request, allowed_hosts=extra_allowed_hosts, require_json=True
+        )
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON request body."}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
+        try:
+            profile = profile_store.register(
+                name=str(body.get("name") or ""),
+                email=str(body.get("email") or ""),
+                password=str(body.get("password") or ""),
+                role=str(body.get("role") or "Verification Engineer"),
+            )
+        except FileExistsError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"profile": profile}, status_code=201)
+
+    async def auth_login(request: Request) -> Response:
+        guard = _check_mutation_request(
+            request, allowed_hosts=extra_allowed_hosts, require_json=True
+        )
+        if guard is not None:
+            return guard
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON request body."}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "Request body must be a JSON object."}, status_code=400)
+        profile = profile_store.authenticate(
+            email=str(body.get("email") or ""),
+            password=str(body.get("password") or ""),
+        )
+        if profile is None:
+            return JSONResponse(
+                {"error": "Invalid email or password. Check your credentials or Sign Up."},
+                status_code=401,
+            )
+        return JSONResponse({"profile": profile}, status_code=200)
+
+    async def list_runs(request: Request) -> Response:
+        profile_filter = str(request.query_params.get("profile") or "").strip().lower()
+        owner_map = profile_store.get_owner_map()
+        allowed_ids: set[str] | None = (
+            profile_store.get_run_ids_for_owner(profile_filter) if profile_filter else None
+        )
         bulk_fn = getattr(store, "list_runs_with_prompts", None)
         if callable(bulk_fn):
             bulk_rows: Any = bulk_fn(limit=100)
@@ -239,10 +495,13 @@ def create_observatory_app(
             rows = [(r, read_store_prompt(store, r.run_id)) for r in store.list_runs(limit=100)]
         enriched: list[dict[str, Any]] = []
         for r, prompt in rows:
+            if allowed_ids is not None and r.run_id not in allowed_ids:
+                continue
             item = r.model_dump(mode="json")
             item["prompt_preview"] = extract_prompt_preview(prompt) if prompt else ""
             item["prompt_hash"] = compute_prompt_hash(prompt) if prompt else ""
             item["latency_sec"] = _compute_latency(r)
+            item["owner_profile"] = owner_map.get(r.run_id, "")
             enriched.append(item)
         return JSONResponse({"runs": enriched})
 
@@ -298,7 +557,9 @@ def create_observatory_app(
         )
 
     async def launch_run(request: Request) -> Response:
-        guard = _check_mutation_request(request, require_json=True)
+        guard = _check_mutation_request(
+            request, allowed_hosts=extra_allowed_hosts, require_json=True
+        )
         if guard is not None:
             return guard
         if run_launcher is None:
@@ -330,6 +591,7 @@ def create_observatory_app(
             )
 
         payload = dict(body)
+        owner_profile = str(payload.pop("owner_profile", "") or "").strip().lower()
         payload["prompt"] = prompt
         payload["mode"] = mode
 
@@ -344,10 +606,24 @@ def create_observatory_app(
                 {"error": f"{type(exc).__name__}: {exc}"},
                 status_code=500,
             )
+        if owner_profile and isinstance(launched, dict):
+            assigned_ids: list[str] = []
+            primary_id = str(launched.get("primary_run_id") or "").strip()
+            if primary_id:
+                assigned_ids.append(primary_id)
+            for rid in launched.get("run_ids") or []:
+                clean_rid = str(rid or "").strip()
+                if clean_rid and clean_rid not in assigned_ids:
+                    assigned_ids.append(clean_rid)
+            for key in ("team_run_id", "baseline_run_id"):
+                val = str(launched.get(key) or "").strip()
+                if val and val not in assigned_ids:
+                    assigned_ids.append(val)
+            profile_store.assign_runs(owner_profile, assigned_ids)
         return JSONResponse(launched, status_code=202)
 
     async def cancel_run(request: Request) -> Response:
-        guard = _check_mutation_request(request)
+        guard = _check_mutation_request(request, allowed_hosts=extra_allowed_hosts)
         if guard is not None:
             return guard
         if run_canceller is None:
@@ -372,7 +648,7 @@ def create_observatory_app(
         return JSONResponse(res, status_code=200)
 
     async def delete_run(request: Request) -> Response:
-        guard = _check_mutation_request(request)
+        guard = _check_mutation_request(request, allowed_hosts=extra_allowed_hosts)
         if guard is not None:
             return guard
         run_id = str(request.path_params["run_id"])
@@ -416,6 +692,8 @@ def create_observatory_app(
                 status_code=501,
             )
         deleted = bool(delete_fn(run_id))
+        if deleted:
+            profile_store.remove_run(run_id)
         return JSONResponse({"run_id": run_id, "deleted": deleted}, status_code=200)
 
     async def stream_run(request: Request) -> Response:
@@ -559,6 +837,8 @@ def create_observatory_app(
         Route("/favicon.ico", endpoint=favicon, methods=["GET"]),
         Route("/api/health", endpoint=health, methods=["GET"]),
         Route("/api/capabilities", endpoint=capabilities, methods=["GET"]),
+        Route("/api/auth/register", endpoint=auth_register, methods=["POST"]),
+        Route("/api/auth/login", endpoint=auth_login, methods=["POST"]),
         Route("/api/runs", endpoint=list_runs, methods=["GET"]),
         Route("/api/runs/launch", endpoint=launch_run, methods=["POST"]),
         Route("/api/runs/{run_id}", endpoint=get_run_detail, methods=["GET"]),

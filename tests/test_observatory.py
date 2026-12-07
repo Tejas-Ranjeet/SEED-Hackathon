@@ -658,3 +658,141 @@ def test_scrub_blind_output_drops_empty_source_cols_and_leaks() -> None:
     assert "| Source |" not in cleaned
     assert "| 1.74 MB/sec |" in cleaned
     assert "| Queue | 76,500 webhooks |" in cleaned
+
+
+def test_observatory_profile_auth_and_run_isolation() -> None:
+    store = RunStore(":memory:")
+    try:
+        _seed_store(store)
+        seen_payloads: list[dict[str, object]] = []
+
+        async def _launcher(payload: dict[str, object]) -> dict[str, object]:
+            seen_payloads.append(dict(payload))
+            idx = len(seen_payloads)
+            run_id = f"run_user_{idx}"
+            store.create_run(
+                RunStatus(
+                    run_id=run_id,
+                    run_type="baseline" if payload.get("mode") == "baseline" else "team",
+                    state=RunState.COMPLETED,
+                    profile="standard",
+                    model="gemini-3.5-flash-lite",
+                    progress=1.0,
+                    phase="completed",
+                ),
+                str(payload.get("prompt", "")),
+            )
+            return {
+                "mode": payload.get("mode", "team"),
+                "primary_run_id": run_id,
+                "run_ids": [run_id],
+            }
+
+        app = create_observatory_app(store, run_launcher=_launcher)
+        with TestClient(app) as client:
+            reg_a = client.post(
+                "/api/auth/register",
+                json={"name": "Alice", "email": "alice@example.com", "password": "secret123"},
+            )
+            assert reg_a.status_code == 201
+            assert (
+                client.post(
+                    "/api/auth/register",
+                    json={"name": "Alice2", "email": "alice@example.com", "password": "secret123"},
+                ).status_code
+                == 409
+            )
+
+            assert (
+                client.post(
+                    "/api/auth/login",
+                    json={"email": "alice@example.com", "password": "wrong"},
+                ).status_code
+                == 401
+            )
+            assert (
+                client.post(
+                    "/api/auth/login",
+                    json={"email": "alice@example.com", "password": "secret123"},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    "/api/auth/register",
+                    json={"name": "Bob", "email": "bob@example.com", "password": "secret456"},
+                ).status_code
+                == 201
+            )
+
+            assert (
+                client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "Alice budget audit", "owner_profile": "alice@example.com"},
+                ).status_code
+                == 202
+            )
+            assert (
+                client.post(
+                    "/api/runs/launch",
+                    json={"prompt": "Bob SLA check", "owner_profile": "bob@example.com"},
+                ).status_code
+                == 202
+            )
+            assert "owner_profile" not in seen_payloads[0]
+
+            alice_runs = client.get("/api/runs?profile=alice@example.com").json()["runs"]
+            bob_runs = client.get("/api/runs?profile=bob@example.com").json()["runs"]
+            assert [r["run_id"] for r in alice_runs] == ["run_user_1"]
+            assert [r["run_id"] for r in bob_runs] == ["run_user_2"]
+
+            all_ids = {r["run_id"] for r in client.get("/api/runs").json()["runs"]}
+            assert {"run_team_obs", "run_user_1", "run_user_2"} <= all_ids
+
+            html = client.get("/").text
+            assert 'id="profile-popover"' in html
+            assert "btn-theme-light" not in html
+            assert "btn-theme-dark" not in html
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_observatory_explicit_allowed_hosts_for_tunnel_sharing() -> None:
+    store = RunStore(":memory:")
+    try:
+        app = create_observatory_app(store, allowed_hosts=["demo.trycloudflare.com"])
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+            base_url="http://127.0.0.1",
+        ) as aclient:
+            ok_reg = await aclient.post(
+                "/api/auth/register",
+                json={"name": "Friend", "email": "friend@example.com", "password": "secret123"},
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "Origin": "https://demo.trycloudflare.com",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert ok_reg.status_code == 201
+
+            bad_host = await aclient.post(
+                "/api/auth/login",
+                json={"email": "friend@example.com", "password": "secret123"},
+                headers={"Host": "evil.example", "Origin": "https://evil.example"},
+            )
+            assert bad_host.status_code == 403
+
+            bad_origin = await aclient.post(
+                "/api/auth/login",
+                json={"email": "friend@example.com", "password": "secret123"},
+                headers={
+                    "Host": "demo.trycloudflare.com",
+                    "Origin": "https://evil.example",
+                    "X-Forwarded-Proto": "https",
+                },
+            )
+            assert bad_origin.status_code == 403
+    finally:
+        store.close()

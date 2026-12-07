@@ -285,11 +285,14 @@ class LLMClient:
         while attempt < max_429_attempts:
             try:
                 resp = await self._http.post(url, headers=headers, json=payload)
-                retry_limit = max_429_attempts if resp.status_code == 429 else self._max_retries
+                is_overload = resp.status_code == 429 or (resp.status_code == 503 and is_prod_delay)
+                retry_limit = max_429_attempts if is_overload else self._max_retries
                 if resp.status_code in _RETRY_STATUS_CODES and attempt + 1 < retry_limit:
                     backoff = self._retry_delay * (2**attempt)
                     if resp.status_code == 429 and is_prod_delay:
                         backoff = min(max(backoff, 5.0 * (attempt + 1)), 25.0)
+                    elif resp.status_code == 503 and is_prod_delay:
+                        backoff = min(max(backoff, 2.5 * (attempt + 1)), 15.0)
                     retry_after = _parse_retry_after(resp.headers.get("retry-after"))
                     await asyncio.sleep(max(backoff, retry_after or 0.0))
                     attempt += 1

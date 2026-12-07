@@ -115,6 +115,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui = sub.add_parser("ui", help="Start Observatory web UI")
     p_ui.add_argument("--host", default="127.0.0.1", help="UI bind host")
     p_ui.add_argument("--port", type=int, default=8765, help="UI listen port")
+    p_ui.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        default=None,
+        help="Explicit Host header allowlist for shared Observatory tunnels (repeatable)",
+    )
     _add_runtime_flags(p_ui)
 
     p_eval = sub.add_parser("eval", help="Run fault-injection and 5-world benchmark suites")
@@ -148,7 +155,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_local_dotenv() -> None:
+    """Load missing variables from local `.env` for non-test CLI runs."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    candidates: list[Path] = [Path.cwd() / ".env"]
+    repo_env = Path(__file__).resolve().parents[2] / ".env"
+    if repo_env not in candidates:
+        candidates.append(repo_env)
+    for env_path in candidates:
+        if not env_path.is_file():
+            continue
+        try:
+            text = env_path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            key, sep, value = line.partition("=")
+            if not sep:
+                continue
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+        return
+
+
 def _resolve_cli_config(args: argparse.Namespace) -> RuntimeConfig:
+    _load_local_dotenv()
     tool_args: dict[str, Any] = {
         "provider": getattr(args, "provider", None),
         "model": getattr(args, "model", None),
@@ -499,6 +540,7 @@ async def _serve_async(args: argparse.Namespace) -> int:
                 run_launcher=controller.launch,
                 run_canceller=controller.cancel,
                 runtime_defaults=controller.runtime_defaults(),
+                allowed_hosts=args.allowed_hosts,
             )
             # In stdio mode, stdout carries MCP JSON-RPC frames — silence uvicorn stdout noise.
             is_stdio = args.transport == "stdio"
@@ -592,6 +634,7 @@ async def _ui_async(args: argparse.Namespace) -> int:
             run_launcher=controller.launch,
             run_canceller=controller.cancel,
             runtime_defaults=controller.runtime_defaults(),
+            allowed_hosts=args.allowed_hosts,
         )
         server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port))
         await server.serve()
@@ -685,6 +728,7 @@ async def _eval_async(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _load_local_dotenv()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.command is None:
